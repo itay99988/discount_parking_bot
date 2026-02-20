@@ -1,4 +1,4 @@
-import csv
+﻿import csv
 import logging
 import math
 import os
@@ -11,10 +11,11 @@ from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandl
 
 CSV_PATH = os.getenv("PARKING_CSV_PATH", "discount_parking_lots.csv")
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+GEOAPIFY_API_KEY = os.getenv("GEOAPIFY_API_KEY", "")
 
-# Free APIs
-NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
-OSRM_ROUTE_URL = "https://router.project-osrm.org/route/v1/foot/{lon1},{lat1};{lon2},{lat2}"
+# Geoapify APIs
+GEOAPIFY_GEOCODE_URL = "https://api.geoapify.com/v1/geocode/search"
+GEOAPIFY_ROUTE_URL = "https://api.geoapify.com/v1/routing"
 
 # Search tuning
 EARTH_RADIUS_KM = 6371.0
@@ -95,18 +96,16 @@ def in_israel_bounds(lat: float, lon: float) -> bool:
 
 
 def geocode_address(address: str) -> Optional[Tuple[float, float, str]]:
-    headers = {"User-Agent": "discount-parking-bot/1.0"}
     params = {
-        "q": address,
-        "format": "jsonv2",
+        "text": address,
         "limit": 1,
-        "countrycodes": "il",
-        "accept-language": "he",
+        "lang": "he",
+        "filter": "countrycode:il",
+        "apiKey": GEOAPIFY_API_KEY,
     }
     try:
         response = requests.get(
-            NOMINATIM_URL,
-            headers=headers,
+            GEOAPIFY_GEOCODE_URL,
             params=params,
             timeout=REQUEST_TIMEOUT,
         )
@@ -119,14 +118,20 @@ def geocode_address(address: str) -> Optional[Tuple[float, float, str]]:
         logger.exception("Failed to parse geocoding response")
         return None
 
-    if not payload:
+    features = payload.get("features") if isinstance(payload, dict) else None
+    if not features:
         return None
 
-    first = payload[0]
+    first = features[0]
     try:
-        lat = float(first["lat"])
-        lon = float(first["lon"])
-        display_name = first.get("display_name", address)
+        geometry = first.get("geometry", {})
+        coords = geometry.get("coordinates", [])
+        if not isinstance(coords, list) or len(coords) < 2:
+            return None
+
+        lon = float(coords[0])
+        lat = float(coords[1])
+        display_name = first.get("properties", {}).get("formatted", address)
         return lat, lon, display_name
     except Exception:
         logger.exception("Invalid geocoding payload: %s", first)
@@ -139,10 +144,13 @@ def fetch_walking_route(
     dst_lat: float,
     dst_lon: float,
 ) -> Optional[Tuple[float, float]]:
-    url = OSRM_ROUTE_URL.format(lon1=src_lon, lat1=src_lat, lon2=dst_lon, lat2=dst_lat)
-    params = {"overview": "false", "alternatives": "false", "steps": "false"}
+    params = {
+        "waypoints": f"{src_lat},{src_lon}|{dst_lat},{dst_lon}",
+        "mode": "walk",
+        "apiKey": GEOAPIFY_API_KEY,
+    }
     try:
-        response = requests.get(url, params=params, timeout=REQUEST_TIMEOUT)
+        response = requests.get(GEOAPIFY_ROUTE_URL, params=params, timeout=REQUEST_TIMEOUT)
         response.raise_for_status()
         payload = response.json()
     except requests.RequestException:
@@ -152,13 +160,25 @@ def fetch_walking_route(
         logger.exception("Failed to parse walking route response")
         return None
 
-    routes = payload.get("routes") if isinstance(payload, dict) else None
-    if not routes:
+    features = payload.get("features") if isinstance(payload, dict) else None
+    if not features:
         return None
 
-    best = routes[0]
-    distance_m = best.get("distance")
-    duration_s = best.get("duration")
+    best = features[0]
+    properties = best.get("properties", {})
+    distance_m = properties.get("distance")
+    duration_s = properties.get("time")
+
+    # Fallback when top-level metrics are absent.
+    if distance_m is None or duration_s is None:
+        legs = properties.get("legs")
+        if isinstance(legs, list) and legs:
+            try:
+                distance_m = sum(float(leg.get("distance", 0.0)) for leg in legs)
+                duration_s = sum(float(leg.get("time", 0.0)) for leg in legs)
+            except Exception:
+                return None
+
     if distance_m is None or duration_s is None:
         return None
     return float(distance_m), float(duration_s)
@@ -200,17 +220,18 @@ def find_top_parkings(lat: float, lon: float, lots: List[ParkingLot]) -> List[Wa
 
 def parking_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
-        [["📍 שלח/י מיקום"], ["רחוב אבן גבירול 69 תל אביב"]],
+        [["עזרה"]],
         resize_keyboard=True,
         one_time_keyboard=False,
     )
+
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = (
         "ברוכים הבאים ל-Discount Parking Bot 🚗\n"
         "אפשר לשלוח כתובת בעברית או לשתף מיקום דרך טלגרם, "
-        "ואחזיר את 3 חניוני הדיסקאונט הקרובים ביותר לפי מרחק הליכה."
+        "ואחזיר את 3 חניוני מפתח דיסקונט הקרובים ביותר לפי מרחק הליכה."
     )
     await update.message.reply_text(text, reply_markup=parking_keyboard())
 
@@ -307,6 +328,8 @@ async def respond_with_parkings(
 def main() -> None:
     if not BOT_TOKEN:
         raise RuntimeError("TELEGRAM_BOT_TOKEN environment variable is required")
+    if not GEOAPIFY_API_KEY:
+        raise RuntimeError("GEOAPIFY_API_KEY environment variable is required")
 
     parking_lots = load_parking_lots(CSV_PATH)
     logger.info("Loaded %d parking lots", len(parking_lots))
